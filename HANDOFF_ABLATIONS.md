@@ -218,6 +218,49 @@ ID 三位依次表示 D、C、B_train。报告结果时增加后缀 `_test0` / `
 
 **结论边界**：跨模型比较同时包含骨干、预训练和训练目标差异，只能支持两种完整方案在该协议下的效果比较。若要进一步归因于“LiDAR 还是单目深度特征分支”，需在独立的 DepthSplat 仓库内增加受控对照：固定其他设置，分别比较原单目深度特征分支、移除该分支的视觉基线，以及以 LiDAR 信息替代该分支的适配方案；逐项说明 LiDAR 的注入位置、监督方式和测试输入。该组也不得复用本仓库代码。未完成受控对照时，不将跨模型分数差直接解释为某个分支更优。
 
+### 7.2 可选：RGB 渲染 + 深度伪彩图对比（指标实验优先）
+
+**优先级**：先完成第一轮 8 组训练、16 组评测，以及深度指标、训练/推理耗时和结果核对。有空再用已有 checkpoint 补这种论文定性图，不为出图额外训练、不占用指标实验或重跑的算力，也不作为第一轮完成的前置条件。原有固定 RGB 可视化照常交付，本节新增的深度导出和排版可后补。
+
+**图是什么**：参考图中每种方法通常是一张目标视角 RGB 渲染图与同视角的深度伪彩图，并排展示外观和几何；准确的深度定义、归一化和颜色需以原论文图注为准。我们复现类似展示方式即可，不要求复现图中的 MuRF/EDUS，也不要为了凑面板新增外部方法训练。深度图不是把 RGB 套一个滤镜，需要模型输出深度或从重建的 Gaussian 渲染深度。
+
+#### 建议对照与样本
+
+- 优先使用 E000_test0、E100_test0、E111_test0、E111_test1；R0 或已完成独立适配评测的 DepthSplat 可在有空时补充。
+- 从正式报告集固定 6～12 个窗口，覆盖道路、建筑、弱纹理、遮挡/薄结构，并保留失败案例。先固定样本清单，再批量导出各组，不按各方法分别挑最好的样本。
+- 每组使用完全相同的 scene、camera、两个 context、target、裁剪、分辨率和目标相机参数。记录 seed、checkpoint、commit 和 bias 开关；E111_test1 标注“测试使用 LiDAR + context 动态标注过滤”。
+- 主图建议列为 `Target GT RGB | 各方法 RGB + target rendered depth`，每行一个固定窗口；如果图太宽，像参考图一样每个方法排成一个 RGB/深度小面板。
+
+#### 当前代码到哪里、还需要补什么
+
+1. **现有入口只存 RGB**：`src/model/model_wrapper.py::test_step` 当前调用 decoder 时 `depth_mode=None`，`test.save_image=true` 只保存 `color/`；当前没有可直接开启的测试深度导出配置。不能仅改 YAML 就宣称已导出深度。
+2. **目标视角深度**：在独立的可视化脚本或测试导出分支中，沿用已编码的完整合并 Gaussian 集合，将 target 的 extrinsics/intrinsics/near/far 传给 decoder，以 `depth_mode="depth"` 得到 `output.color` 和 `output.depth`；也可保留原 RGB 调用，额外调用 `decoder.render_depth(...)`。无需再次训练，也无需重复编码同一样本。
+3. **渲染深度的口径**：`src/model/decoder/cuda_splatting.py::render_depth_cuda` 当前将 Gaussian 的相机 Z 当作颜色，用黑背景进行 alpha 合成，未按累计 alpha 归一化。它是渲染深度可视化，低透明度区域可能偏小，不等于前表面真值或网络原始预测。各自模型若采用不同深度渲染定义，需统一或在图注明确说明；不能直接据此新增定量排名。天空和低覆盖区域也不能仅靠颜色解释为几何准确。
+4. **另存网络预测深度**：若要展示 LiDAR 对视觉深度学习的影响，另存各 context 的 `D_visual`（clamp 后、硬替换前）并与对应 context RGB 配对；需要补充导出这个中间量。不要把 context 预测深度贴到 target RGB 旁，也不要把硬替换后锚点当作网络预测改善。其原始逆深度来自 `raw_context_inverse_depth`，转换时按第 6 节统一 clamp 口径。
+5. **导出内容**：保存未着色的 float32 深度 `.npy`、有效/覆盖 mask、RGB 与 GT PNG、深度伪彩 PNG，以及样本身份和色标参数 JSON。目标视角渲染深度和 context 原始预测分目录命名，避免混用；图内明确 `rendered depth` / `pre-anchor predicted depth`。
+
+完成上述导出分支后，可沿用以下现有测试入口加载权重；**此命令本身仍只保证当前 RGB 导出，不会自动生成深度图**：
+
+```bash
+python -m src.main +experiment=full_shared mode=test \
+  checkpointing.load=/absolute/path/to/matching_checkpoint.ckpt \
+  model.encoder.use_lidar_bias_test=false \
+  wandb.name=qualitative_test0 \
+  test.compute_scores=false test.save_image=true test.save_video=false \
+  test.output_path=outputs/qualitative \
+  hydra.run.dir=outputs/qualitative_runs/test0
+```
+
+使用与对应实验组匹配的配置、loss 删除覆盖和已修正的报告 split；test1 改为 `use_lidar_bias_test=true`、保持 `dataset.load_lidar_depth=true`，并更换输出目录。最好在可视化脚本中按固定清单只跑选定窗口，避免为出几张图重跑整个数据集。此运行包含深度渲染和图片保存，不用于正式推理计时。
+
+#### 色标、拼图与交付
+
+- 所有方法、样本共用一种深度定义和固定色标。可采用相机 Z-depth 1～80 m，先计算 `u = clip((log(D) - log(1)) / (log(80) - log(1)), 0, 1)`，再使用 `turbo` 色图，并附颜色条及单位；若范围不适合目标渲染深度，可在全图组统一调整并记录。颜色方向一致，不对各方法分别拉伸。
+- 可复用 `src/visualization/color_map.py::apply_color_map_to_image`。已有 `render_video_generic` 使用每次输出的分位数范围自动着色，不能原样用于跨方法公平对照；这里改用统一固定范围，并记录是否展示 depth、inverse depth 或 log-depth。
+- 对 NaN/Inf、非正深度及明确判定的无覆盖像素单独置白或统一底色；不得把无效零值当近处深度。若额外渲染累计 alpha 并设覆盖阈值，各方法使用相同规则且记录阈值；当前 decoder 不直接输出覆盖 mask，需补实现，不能把天空一律假定为无效。
+- RGB、深度和误差图保持相同尺寸/裁剪，禁止各方法分别平滑、美化。稀疏 LiDAR 叠加图可作为补充，缺测位置保持缺测，不包装成稠密 GT；深度误差只能在有独立有效参考的位置计算。
+- 最终交付固定样本清单、原始深度/图片、统一色标配置、导出和拼图脚本、可复现命令，以及论文可用的 PNG/PDF。暂时没时间完成时在台账标记“可选出图未做”，优先保证定量实验完整。
+
 ## 8. 交付清单与记录模板
 
 下列记录中，逐样本身份、独立深度误差、准确GPU计时和端到端/训练计时尚需补充实现，不能把要求当作现有输出。
@@ -269,5 +312,6 @@ ID 三位依次表示 D、C、B_train。报告结果时增加后缀 `_test0` / `
 
 - **11 月 5 日前核算算力**：用实测单组训练时长计算 8 组训练、16 组评测及扩展实验的总 GPU 小时，预留失败重跑时间。并行任务按可用 GPU 和显存安排，计时实验独占测量资源；资源不足时及时落实额外算力。
 - **第一轮优先**：不得为赶时间单独缩短某组经验证后确定的统一训练预算、漏掉训练组合，或省略 test0/test1 中的一次评测。数据准备、脚本开发和结果整理可与已验证的训练任务交错推进。
+- **深度定性图可后补**：第 7.2 节 RGB/深度伪彩对比仅在指标、耗时与必要重跑任务得到保障后安排，用已有 checkpoint 完成，不挤占定量实验排期。
 - **扩展范围提前确定**：第 7 节中的权重重训练、多 seed、外部方法复现与第二数据集工作量差异较大；11 月 21 日前根据第一轮结果和剩余算力明确本月范围。未纳入的探索项登记为后续工作，不能标记为已完成。
 - **每天更新实验台账**：记录组别、seed、运行状态、当前步数、预计完成时间、输出目录和失败原因。11 月 18 日检查第一轮是否全部完成，11 月 25 日冻结新增任务，最后几天用于补齐和复核。

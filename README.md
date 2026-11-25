@@ -69,8 +69,6 @@ flowchart TD
     MASK --> LC
 ```
 
-`to_disparity` 是单个共享的 `Conv2d → GELU → Conv2d`，输出逆深度残差与 density；没有按 context 拆成独立头。`to_gaussians` 预测 sub-pixel offset、scale、rotation 和 SH 等原始属性，两路 context 共同使用。当前没有交替训练或旧拆头 checkpoint 自动迁移逻辑。
-
 `GaussianAdapter` 是从网络输出构建 Gaussian 参数的转换模块，不是额外的 LiDAR cross-attention 属性修正网络。两路 context 的 Gaussian 合并后用于 target 和 context 渲染。
 
 ### 2.2 LiDAR 硬替换

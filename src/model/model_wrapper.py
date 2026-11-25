@@ -18,6 +18,7 @@ from ..dataset.data_module import get_data_shim
 from ..dataset.types import BatchedExample
 from ..dataset import DatasetCfg
 from ..evaluation.metrics import compute_lpips, compute_psnr, compute_ssim
+from ..evaluation.depth_metrics import sparse_depth_statistics
 from ..global_cfg import get_cfg
 from ..loss import Loss
 from ..loss.loss_context_rgb import LossContextRgb
@@ -57,6 +58,7 @@ class TestCfg:
     save_image: bool
     save_video: bool
     eval_time_skip_steps: int
+    compute_depth_scores: bool = False
 
 
 @dataclass
@@ -118,6 +120,10 @@ class ModelWrapper(LightningModule):
         # This is used for testing.
         self.benchmarker = Benchmarker()
         self.eval_cnt = 0
+
+        if self.test_cfg.compute_depth_scores and not self.test_cfg.compute_scores:
+            raise ValueError("compute_depth_scores requires test.compute_scores=true.")
+        self.test_sample_records = []
 
         if self.test_cfg.compute_scores:
             self.test_step_outputs = {}
@@ -242,11 +248,42 @@ class ModelWrapper(LightningModule):
                 compute_lpips(rgb_gt, rgb).mean().item()
             )
 
+            scene_name, camera_name, first_context_token = scene, None, None
+            if get_cfg()["dataset"]["name"] == "nuscenes":
+                stem, first_context_token = scene.rsplit("_", 1)
+                scene_name, separator, camera_name = stem.partition("_")
+                if not separator:
+                    camera_name = get_cfg()["dataset"]["camera_name"]
+            record = {
+                "sample_index": batch_idx,
+                "scene_key": scene,
+                "scene_name": scene_name,
+                "camera_name": camera_name,
+                "first_context_sample_token": first_context_token,
+                "context_indices": batch["context"]["index"][0].detach().cpu().tolist(),
+                "target_indices": batch["target"]["index"][0].detach().cpu().tolist(),
+                "psnr": self.test_step_outputs["psnr"][-1],
+                "ssim": self.test_step_outputs["ssim"][-1],
+                "lpips": self.test_step_outputs["lpips"][-1],
+                "test_lidar_hard_replacement": getattr(self.encoder.cfg, "use_lidar_bias_test", False),
+            }
+            if self.test_cfg.compute_depth_scores:
+                context = batch["context"]
+                if "lidar_depth" not in context:
+                    raise ValueError("Depth scores require dataset.load_lidar_depth=true.")
+                record["pre_anchor_depth"] = sparse_depth_statistics(
+                    gaussians.raw_context_inverse_depth,
+                    context["lidar_depth"], context["near"], context["far"],
+                )
+            self.test_sample_records.append(record)
+
     def on_test_end(self) -> None:
         name = get_cfg()["wandb"]["name"]
         out_dir = self.test_cfg.output_path / name
         saved_scores = {}
         if self.test_cfg.compute_scores:
+            if not self.test_sample_records:
+                raise RuntimeError("Evaluation produced no samples; check the dataset split.")
             self.benchmarker.dump_memory(out_dir / "peak_memory.json")
             self.benchmarker.dump(out_dir / "benchmark.json")
 
@@ -266,8 +303,43 @@ class ModelWrapper(LightningModule):
                 )
                 self.time_skip_steps_dict[tag] = 0
 
+            saved_scores["sample_count"] = len(self.test_sample_records)
+            if self.test_cfg.compute_depth_scores:
+                stats = [record["pre_anchor_depth"] for record in self.test_sample_records]
+                valid = [item for item in stats if item["valid_points"] > 0]
+                point_count = sum(item["valid_points"] for item in stats)
+                saved_scores["depth_valid_points"] = point_count
+                saved_scores["depth_samples_without_valid_points"] = len(stats) - len(valid)
+                saved_scores["depth_absrel_sample_mean"] = (
+                    sum(item["absrel"] for item in valid) / len(valid) if valid else None
+                )
+                saved_scores["depth_absrel_pixel_weighted"] = (
+                    sum(item["absrel_sum"] for item in stats) / point_count if point_count else None
+                )
+                saved_scores["depth_rmse_pixel_weighted_m"] = (
+                    (sum(item["squared_error_sum_m2"] for item in stats) / point_count) ** 0.5
+                    if point_count else None
+                )
+                print("pre-anchor depth:", {
+                    key: value for key, value in saved_scores.items() if key.startswith("depth_")
+                })
+            with (out_dir / "scores_per_sample.json").open("w") as f:
+                json.dump(self.test_sample_records, f, indent=2)
+            with (out_dir / "evaluation_protocol.json").open("w") as f:
+                json.dump({
+                    "dataset": get_cfg()["dataset"]["name"],
+                    "dataset_version": get_cfg()["dataset"].get("version"),
+                    "test_lidar_hard_replacement": getattr(self.encoder.cfg, "use_lidar_bias_test", False),
+                    "depth_scores_enabled": self.test_cfg.compute_depth_scores,
+                    "depth_definition": "context camera Z-depth in meters",
+                    "depth_prediction": "reciprocal of clamped raw visual inverse depth before hard replacement",
+                    "valid_points": "finite positive context LiDAR within inclusive near/far; dataset dynamic filtering applies",
+                    "aggregation": "sample mean of AbsRel and separately point-weighted AbsRel/RMSE",
+                    "evaluation_point_role": "input anchors when test hard replacement is enabled; diagnostic, not held-out geometry",
+                }, f, indent=2)
             with (out_dir / f"scores_all_avg.json").open("w") as f:
                 json.dump(saved_scores, f)
+            self.test_sample_records.clear()
             self.benchmarker.clear_history()
         else:
             self.benchmarker.dump(self.test_cfg.output_path / name / "benchmark.json")

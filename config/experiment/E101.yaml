@@ -1,0 +1,18 @@
+# @package _global_
+# D=1, C=0, B_train=1. Evaluate each checkpoint with B_test=false/true.
+defaults:
+  - ablation_common
+  - override /loss: [mse, lpips, lidar_inverse_depth]
+  - _self_
+
+wandb:
+  name: E101
+  tags: [nuscenes, ablation, E101]
+
+dataset:
+  load_lidar_depth: true
+
+model:
+  encoder:
+    use_lidar_bias_train: true
+    use_lidar_bias_test: false

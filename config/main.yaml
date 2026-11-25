@@ -59,6 +59,7 @@ train:
 test:
   output_path: outputs/test
   compute_scores: false
+  compute_depth_scores: false
   eval_time_skip_steps: 0
   save_image: true
   save_video: false

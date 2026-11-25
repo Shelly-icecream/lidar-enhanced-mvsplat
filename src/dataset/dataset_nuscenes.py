@@ -13,6 +13,7 @@ from nuscenes.utils.splits import create_splits_scenes
 from pyquaternion import Quaternion
 
 from .dataset import DatasetCfgCommon
+from .nuscenes_splits import select_nuscenes_scene_names
 from .shims.augmentation_shim import apply_augmentation_shim
 from .shims.crop_shim import apply_crop_shim
 from .types import Stage
@@ -175,22 +176,9 @@ class DatasetNuScenes(IterableDataset):
         """Build temporal windows per camera, keeping calibration streams separate."""
         split_scenes = create_splits_scenes()
 
-        if self.cfg.version == "v1.0-mini":
-            if self.stage == "train":
-                allowed_scene_names = set(split_scenes["mini_train"])
-            elif self.stage in ("val", "test"):
-                allowed_scene_names = set(split_scenes["mini_val"])
-            else:
-                raise ValueError(f"Unknown stage: {self.stage}")
-        else:
-            if self.stage == "train":
-                allowed_scene_names = set(split_scenes["train"])
-            elif self.stage == "val":
-                allowed_scene_names = set(split_scenes["val"])
-            elif self.stage == "test":
-                allowed_scene_names = set(split_scenes["test"])
-            else:
-                raise ValueError(f"Unknown stage: {self.stage}")
+        allowed_scene_names = select_nuscenes_scene_names(
+            self.cfg.version, self.stage, split_scenes
+        )
 
         items = []
         camera_names = getattr(self.cfg, "camera_names", None)
