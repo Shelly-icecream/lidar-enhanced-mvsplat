@@ -1,289 +1,139 @@
 # LiDAR-Enhanced MVSplat
 
-本项目基于 [MVSplat](https://github.com/donydchen/mvsplat)，将稀疏 LiDAR 用于 nuScenes 时序输入的深度监督与 Gaussian 中心深度锚定。当前 main 使用 **full_shared** 实现：两路 context 共享完整视觉网络和预测头，全参数微调。
+基于 [MVSplat](https://github.com/donydchen/mvsplat) 的前馈式 3D Gaussian Splatting（3DGS）重建，用稀疏 LiDAR 测距约束 nuScenes 驾驶场景中的高斯定位。每个样本取同一路相机的两个关键帧 `[t-1, t+1]`，重建并渲染中间帧 `t`。训练覆盖六路相机，每个窗口独立处理。
 
-本文介绍当前实现、数据要求和训练评测用法。
+## Installation
 
-> **环境配置**：请查阅 [MVSplat 官方 GitHub 的 Installation 说明](https://github.com/donydchen/mvsplat#installation)。本项目不提供环境搭建步骤，安装过程以原仓库说明为准。
+需要 NVIDIA GPU、支持 CUDA 的 PyTorch 与 TorchVision，以及与 PyTorch CUDA 版本匹配、可用于编译扩展的 CUDA Toolkit。以下命令从仓库根目录执行。PyTorch 安装与预训练权重下载见 [MVSplat 官方说明](https://github.com/donydchen/mvsplat#installation)。
 
-## 1. 当前入口与默认设置
-
-nuScenes 的训练与测试入口是 `config/experiment/full_shared.yaml`，使用共享网络和预测头。仓库另保留 acid、dtu 配置。
-
-| 项目 | full_shared 当前设置 |
-| --- | --- |
-| 数据 | nuScenes `v1.0-mini` |
-| 相机 | 六路相机分别生成样本，共同训练 |
-| 输入 / 目标 | 同一相机 `[t-1, t+1] → t` |
-| 图像分辨率 | 176 × 320 |
-| 深度范围 | camera Z-depth 1～80 m |
-| 深度候选 / 每像素 Gaussian | 128 / 1 |
-| 可训练参数 | `frozen_params: []`，不显式冻结 encoder 参数 |
-| 初始化 | `checkpoints/re10k.ckpt`，只加载模型权重 |
-| batch size | train=2，val/test=1 |
-| 步数 / 初始配置学习率 | 60000 / `1e-4` |
-| 优化器 / 调度器 | Adam / OneCycleLR，余弦退火 |
-| checkpoint | 每2000个训练step保存，`save_top_k: -1` |
-| 在线验证 / W&B | 默认关闭 / disabled |
-| LiDAR 硬替换 | 训练、测试均开启 |
-
-六路数据共同训练不等于六相机联合融合；一个样本只使用同一相机的两个时序 context。
-
-## 2. 模型与损失
-
-### 2.1 前向流程
-
-```mermaid
-flowchart TD
-    RGB[两张 Context RGB] --> BACK[共享多视图 backbone]
-    BACK --> CV[逆深度候选 cost volume + 图像特征]
-    CV --> CORR[corr_refine_net + regressor_residual]
-    CORR --> LOW[depth_head_lowres / softmax]
-    LOW --> COARSE[粗逆深度与置信度上采样]
-    BACK --> UP[upsampler + proj_feature]
-    RGB --> REF[共享 refine_unet]
-    COARSE --> REF
-    UP --> REF
-    REF --> DISP[共享 to_disparity]
-    DISP --> RAW[粗逆深度 + 逆深度残差]
-    DISP --> DENS[sigmoid density / opacity 映射]
-    REF --> ATTR[共享 to_gaussians]
-    RGB --> ATTR
-    UP --> ATTR
-    RAW --> DEPTH[clamp 后取倒数 / Z-depth]
-    POINTS[Context 单帧 LiDAR] --> FILTER[丢弃 context 动态框内的投影点]
-    MASK[各 context 自己的动态 mask] --> FILTER
-    FILTER --> LIDAR[过滤后的稀疏 Z-depth]
-    LIDAR --> REPLACE[有效像素硬替换]
-    DEPTH --> REPLACE
-    REPLACE --> GEO[按 sub-pixel ray 将 Z-depth 转为射线距离]
-    GEO --> GAUSS[GaussianAdapter 构建 Gaussian]
-    DENS --> GAUSS
-    ATTR --> GAUSS
-    GAUSS --> TARGET[渲染 target]
-    GAUSS --> CONTEXT[完整 Gaussian 集合渲染各 context]
-    RAW --> LD[LiDAR 逆深度 Smooth L1]
-    LIDAR --> LD
-    TARGET --> LT[target MSE + LPIPS]
-    CONTEXT --> LC[静态区域 context MSE]
-    MASK --> LC
+```bash
+conda create -n lidar-mvsplat python=3.10 -y
+conda activate lidar-mvsplat
+# 先按上方说明安装适配本机 CUDA 的 PyTorch 和 TorchVision。
+python -m pip install -r requirements.txt nuscenes-devkit
+# 拉取 CUDA 光栅化扩展使用的 GLM 头文件（首次安装）。
+git clone --depth 1 --branch 0.9.9.8 https://github.com/g-truc/glm.git \
+  diff-gaussian-rasterization-modified-main/third_party/glm
+python -m pip install --no-build-isolation ./diff-gaussian-rasterization-modified-main
 ```
 
-`GaussianAdapter` 是从网络输出构建 Gaussian 参数的转换模块，不是额外的 LiDAR cross-attention 属性修正网络。两路 context 的 Gaussian 合并后用于 target 和 context 渲染。
+正式消融使用单张 RTX 4090 D、PyTorch 2.5.1+cu118 和 CUDA 11.8。
 
-### 2.2 LiDAR 硬替换
+## Data and Checkpoints
 
-`dataset.load_lidar_depth=true` 时，数据集使用 nuScenes SDK 将各 context 对应的单帧 `LIDAR_TOP` 投影到相机，再映射到裁剪图像；同像素多点保留最近 Z-depth，缺失处为0，不做稠密补全。使用相机和 LiDAR 各自拍摄时刻的标定与 ego pose。原始点云仍需读取并投影，但落在各 context 自己的动态框内的点在写入深度图前丢弃，对应像素保持0；训练与测试均执行过滤。
-
-硬替换位于视觉逆深度 refinement、clamp 和取倒数之后，Gaussian 构建之前。只替换有限、正数且位于 near/far 范围内的点。替换像素不通过中心深度向视觉深度分支回传梯度，其他像素保留原梯度。
-
-```yaml
-model:
-  encoder:
-    use_lidar_bias_train: true
-    use_lidar_bias_test: true
-```
-
-训练模式使用 train 开关；验证、测试的 eval 模式使用 test 开关。它们不影响下面的 LiDAR 逆深度监督是否启用。
-
-### 2.3 当前总损失
-
-full_shared 的实际目标为：
+从 [nuScenes 下载页](https://www.nuscenes.org/download) 获取 mini 或完整 trainval 数据。从 [MVSplat 项目仓库](https://github.com/donydchen/mvsplat) 下载 RE10K 预训练权重，保存为 `checkpoints/re10k.ckpt`。
 
 ```text
-L = L_target_MSE + 0.05 L_target_LPIPS
-  + 1.0 L_LiDAR_inverse_depth + 1.0 L_context_RGB
-```
-
-- **target MSE**：整张 target 图像的均方误差，当前没有应用动态 mask。
-- **target LPIPS**：VGG LPIPS，输入 normalize，整图计算，从 step 0 起启用。
-- **LiDAR inverse depth**：在有效 context LiDAR 像素上，比较截断和硬替换之前的 `粗逆深度 + 残差` 与 `1 / LiDAR Z-depth`，使用 `beta=0.01` 的 Smooth L1，按有效元素数归一化。数据端已将动态框内的点过滤为0，因此不参与此 loss；loss 内无需再次读取 mask。无有效点时为0，有效原始预测保留梯度。
-- **context RGB**：把两路 Gaussian 的完整合并集合分别渲染回两个 context 相机，在各自 `dynamic_mask < 0.5` 的静态区域计算 MSE；不是仅渲染该 context 自己的 Gaussian。
-
-当前没有 gradient loss 或 `cross_visual_depth` loss。注册的 loss 包括 mse、lpips、depth、lidar_inverse_depth 和 context_rgb；full_shared 不启用 depth loss。
-
-### 2.4 动态 mask 的实际用途
-
-数据集根据带动态 attribute 的 annotation 3D box 投影二维矩形，并扩张：
-
-```yaml
-dataset:
-  dynamic_mask_expansion_ratio: 0.15
-  dynamic_mask_min_padding_px: 8
-  dynamic_mask_min_depth: 0.01
-```
-
-仅生成各 context 自己时刻的 mask，动态属性为 `vehicle.moving`、`pedestrian.moving`、`cycle.with_rider`。3D 框投影成二维矩形，每侧扩展对应宽/高的15%，至少8像素。**target mask 已删除**，不再生成跨时刻投影并集，也不写入 target batch。
-
-| 环节 | 动态区域处理 |
-| --- | --- |
-| 输入 RGB、特征与 cost volume | 保留完整图像 |
-| context RGB loss | 排除各自动态框内的误差，按静态有效元素数归一化 |
-| LiDAR 深度图 | 写入前丢弃动态框内的投影点，位置记0 |
-| LiDAR inverse-depth loss / 硬替换 | 自动跳过0值；框内不受 LiDAR 监督或替换 |
-| target MSE、LPIPS 与测试指标 | 全图计算，动态区域参与 |
-
-动态区域的 Gaussian 没有被删除，仍参与合并和渲染；若影响框外像素，仍可能通过重建误差获得梯度。
-
-`dataset.load_lidar_depth=false` 只关闭点云读取与投影，当前仍根据 annotation 生成 context mask，供 context RGB loss 使用。未启用 context RGB loss 且关闭 LiDAR 加载时，生成的 mask 不参与训练目标。启用 LiDAR 时，其过滤仍依赖 context 动态标注。
-
-## 3. 数据准备
-
-```text
-datasets/nuscenes/
-├── maps/
-├── samples/
-├── sweeps/                 # 按下载包提供；当前深度使用单帧点云
-├── v1.0-mini/
-└── v1.0-trainval/          # 扩大数据时准备
+datasets/
+├── nuscenes/               # mini
+│   ├── maps/
+│   ├── samples/
+│   └── v1.0-mini/
+└── nuscenes_trainval/      # 完整 trainval
+    ├── maps/
+    ├── samples/
+    └── v1.0-trainval/
 checkpoints/
 └── re10k.ckpt
 ```
 
-RE10K 预训练权重从 [MVSplat 官方仓库](https://github.com/donydchen/mvsplat)获取。full_shared 设置 `unimatch_weights_path: null`，通过完整 RE10K checkpoint 初始化；构造 backbone 时打印的 from scratch 不代表随后没有加载完整权重。若改为从头训练，则需要自行决定是否提供 backbone 初始化。
+`samples/` 需包含相机图像和关键帧 `LIDAR_TOP` 点云。目录不同可以用 `dataset.root` 覆盖。
 
-## 4. nuScenes 采样与划分
+| 版本 | 训练场景 | 离线评测场景（`mode=test`） |
+| --- | --- | --- |
+| `v1.0-mini` | `mini_train` | `mini_val` |
+| `v1.0-trainval` | 官方 `train` | 官方 `val` |
 
-当前数据集只支持 `num_context_views=2`、`num_target_views=1`，`frame_stride` 为正数。在每个 scene 的 sample 链上构建 `[t-stride,t+stride] → t`，不调用通用 view_sampler 选择时序窗口。改用 `dataset/view_sampler=evaluation` 不会将 nuScenes 变成 RE10K evaluation index 协议。
+## Quick Start
 
-| 数据版本 | train | val | mode=test |
-| --- | --- | --- | --- |
-| v1.0-mini | mini_train | mini_val | mini_val |
-| 非 mini（当前代码分支） | 官方 train | 官方 val | 官方 test |
-
-`dataset.version=v1.0-trainval` 可用于完整数据训练。当前 `mode=test` 选择官方 test 场景，不会自动评测官方 val；在 trainval 元数据下可能为空，且当前动态 mask 依赖 annotation。因此完整数据的本地离线评测需先修正 split 映射：官方 train 场景训练，本地 `mode=test` 使用官方 val 场景。数据划分应按完整 scene 进行，避免相邻时序窗口跨集合重叠。
-
-默认 `num_workers=0`。nuScenes 实现为 IterableDataset，当前迭代器未按 worker/rank 分片；不要未经验证就增加 worker 或用多 GPU 正式报告结果，以免重复迭代样本。
-
-只使用前视相机：
-
-```text
-dataset.camera_names=null dataset.camera_name=CAM_FRONT
-```
-
-## 5. 训练、恢复与配置检查
-
-### 5.1 full_shared 微调
+用 RE10K 权重在 mini 的前向相机上直接评测。模型以 RGB 为输入，LiDAR 仅作为深度评分的参考。
 
 ```bash
-python -m src.main +experiment=full_shared mode=train \
+CUDA_VISIBLE_DEVICES=0 python -m src.main +experiment=E000 mode=test \
+  dataset.root=datasets/nuscenes dataset.version=v1.0-mini \
+  dataset.camera_names=null dataset.camera_name=CAM_FRONT \
   checkpointing.load=checkpoints/re10k.ckpt \
-  checkpointing.resume=false \
-  wandb.name=full_shared \
-  hydra.run.dir=outputs/full_shared/train
+  dataset.load_lidar_depth=true model.encoder.use_lidar_bias_test=false \
+  '~loss.lpips' test.compute_scores=true test.compute_depth_scores=true \
+  test.save_image=true wandb.mode=disabled wandb.name=R0_mini \
+  test.output_path=outputs/eval hydra.run.dir=outputs/runs/R0_mini
 ```
 
-默认60000步；通过 `trainer.max_steps` 覆盖总训练步数。
+结果位于 `outputs/eval/R0_mini/`，包含渲染图、汇总指标和逐窗口记录。
+
+## Training
+
+`E101` 是本文采用的融合方案，训练时开启 LiDAR 逆深度监督与硬替换。`E000` 是同预算的纯视觉微调基线。以下命令从同一 RE10K 权重微调，使用正式消融的 80,190 步预算。
 
 ```bash
-# 只检查 Hydra 合成配置，不启动训练
-python -m src.main +experiment=full_shared --cfg job
+GROUP=E101  # 改为 E000 可训练纯视觉基线
+CUDA_VISIBLE_DEVICES=0 python -m src.main "+experiment=$GROUP" mode=train \
+  dataset.root=datasets/nuscenes_trainval dataset.version=v1.0-trainval \
+  checkpointing.load=checkpoints/re10k.ckpt checkpointing.resume=false \
+  trainer.max_steps=80190 wandb.mode=disabled "wandb.name=$GROUP" \
+  "hydra.run.dir=outputs/train/$GROUP"
 ```
 
-当前 `wandb.name` 默认是历史遗留的 baseline，不能根据此名称判断是否关闭 LiDAR。建议显式覆盖运行名称；W&B 默认 disabled，启用时自行设置 project、entity 和 mode。
+训练使用全参数微调、批大小 2、Adam 和 OneCycleLR，峰值学习率为 `1e-4`。权重保存在 `outputs/train/<组名>/checkpoints/`，周期保存间隔为 2,000 步。评测时请指定实际保存的 checkpoint 文件。
 
-### 5.2 调度与在线验证
+从已有训练 checkpoint 恢复时，将 `checkpointing.load` 改为对应文件并设置 `checkpointing.resume=true`，同时保留原组的训练配置和总步数。可在命令末尾加 `--cfg job` 查看 Hydra 合成配置。正式实验使用单卡和 `num_workers=0`。
 
-`cosine_lr=true` 实际构造 `OneCycleLR(total_steps=max_steps+10, pct_start=0.01, cycle_momentum=False, anneal_strategy='cos')`，并非手写 warmup+cosine；此路径不使用配置里的 `warm_up_steps=500`。设为 false 才使用对应 warm_up_steps 的 LinearLR。
+## Evaluation
 
-调度曲线取决于总步数；60000步调度中的第40000步不等于40000总步数调度的最后一步。
-
-默认 `train.run_validation=false`，不执行在线验证和 sanity validation。需要时设置 `train.run_validation=true`；当前 val dataloader 使用 ValidationWrapper 的单样本封装，不能把在线验证当作完整验证集评测。训练保留 loss 和 checkpoint，正式指标通过离线评测获得。
-
-## 6. 离线测试
-
-### 6.1 测试已训练 full_shared（mini）
+评测融合方案时，用其训练权重打开推理硬替换。以下示例使用正式实验的本地权重路径。从新克隆的仓库运行时，将 `CKPT` 改为自己训练保存的文件。
 
 ```bash
-python -m src.main +experiment=full_shared mode=test \
-  checkpointing.load=/absolute/path/to/full_shared.ckpt \
-  wandb.name=full_shared_test \
-  test.compute_scores=true \
-  test.output_path=outputs/evaluation \
-  hydra.run.dir=outputs/full_shared/test
+CKPT=outputs/ablation_trainval/20261119_104001_UTC/training/E101/checkpoints/final.ckpt
+CUDA_VISIBLE_DEVICES=0 python -m src.main +experiment=E101 mode=test \
+  dataset.root=datasets/nuscenes_trainval dataset.version=v1.0-trainval \
+  "checkpointing.load=$CKPT" dataset.load_lidar_depth=true \
+  model.encoder.use_lidar_bias_test=true \
+  test.compute_scores=true test.compute_depth_scores=true test.save_image=false \
+  wandb.mode=disabled wandb.name=E101_test1 \
+  test.output_path=outputs/eval hydra.run.dir=outputs/runs/E101_test1
 ```
 
-full_shared 默认开启测试时的 LiDAR 硬替换。关闭时设置 `model.encoder.use_lidar_bias_test=false dataset.load_lidar_depth=false`。测试不执行训练 loss，因此可以保留 LiDAR loss 配置并关闭点云加载。
+- **同权重对照**：将推理硬替换设为 `false`，并将运行名称和 Hydra 输出目录改为 `E101_test0`。保持 LiDAR 加载开启以计算深度指标。
+- **纯视觉微调基线**：使用 `+experiment=E000` 和对应权重，关闭推理硬替换。
+- **R0 直接推理**：沿用 Quick Start 的设置，把数据路径和版本改为上述完整 trainval 设置，去掉两项相机覆盖以恢复六路相机，并另设运行名称。
 
-测试 batch size 必须为1。测试入口通过 Lightning 加载 checkpoint；`checkpointing.resume` 的训练恢复开关不用于改变测试的权重来源。
+`scores_all_avg.json` 记录全图 PSNR、SSIM、LPIPS，以及在有效 LiDAR 像素上汇总的硬替换前上下文深度 AbsRel 和 RMSE。`scores_per_sample.json` 保存场景、相机、窗口标识和逐窗口指标。指标文件在评测完成后写入 `test.output_path/<运行名称>/`。完整报告集包含 34,314 个窗口。
 
-### 6.2 RE10K 纯视觉直接推理
+## Method and Ablations
 
-使用 full_shared 关闭 LiDAR，从 RE10K 预训练权重直接推理：
+编码器用共享特征和多视图代价体预测逆深度。LiDAR 单帧点云投影到各自的上下文图像，利用 nuScenes 动态物体标注过滤测点，同一像素保留最近的轴向深度。训练时在截断和硬替换前用有效测点施加 Smooth L1 逆深度监督。启用硬替换时，在构建高斯之前用测量值覆盖有效像素的预测深度，再按亚像素射线将轴向深度换算为射线距离。开启推理硬替换需要上下文点云和动态标注。
 
-```bash
-python -m src.main +experiment=full_shared mode=test \
-  checkpointing.load=checkpoints/re10k.ckpt \
-  model.encoder.use_lidar_bias_train=false \
-  model.encoder.use_lidar_bias_test=false \
-  dataset.load_lidar_depth=false \
-  '~loss.lidar_inverse_depth' '~loss.context_rgb' '~loss.lpips' \
-  wandb.name=re10k_visual \
-  test.output_path=outputs/evaluation \
-  hydra.run.dir=outputs/re10k_visual/test
-```
+[实验配置](config/experiment/) 提供 `E000` 至 `E111`。三位数字依次表示逆深度监督、静态区域上下文 RGB 重建监督、训练硬替换。每个训练权重可分别运行 `test0`（关闭推理硬替换）和 `test1`（开启）。`full_shared` 是保留的探索配置，默认在 mini 上启用上下文重建监督。
 
-测试不计算训练 loss；上面的 loss 覆盖也避免实例化不需要的训练项。
+| 方案 | PSNR ↑ | SSIM ↑ | LPIPS ↓ | 上下文 AbsRel ↓ | 上下文 RMSE（m）↓ |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| R0 直接推理 | 23.0245 | 0.6345 | 0.3370 | 0.8752 | 15.9464 |
+| `E000_test0` | 24.9374 | 0.6884 | 0.2483 | 1.1619 | 14.4238 |
+| `E101_test1` | 24.5654 | 0.6784 | 0.2627 | 0.1811 | 6.4072 |
 
-### 6.3 输出与指标口径
+完整验证集上，纯视觉微调基线取得这三组中最佳的图像指标，融合方案取得最低的替换前上下文深度误差。
 
-测试写入 `test.output_path / wandb.name`，与 Hydra run dir 不同：
+## Citation
 
-```text
-outputs/evaluation/full_shared_test/
-├── <scene_camera_window>/color/<target_index>.png
-├── scores_psnr_all.json
-├── scores_ssim_all.json
-├── scores_lpips_all.json
-├── scores_all_avg.json
-├── benchmark.json
-└── peak_memory.json
-```
-
-PSNR/SSIM 越高越好，LPIPS 越低越好，均为整图指标。逐批分数JSON当前是数值列表，没有显式样本ID。`eval_time_skip_steps=5` 仅排除前几个 batch 的计时，不排除其图像质量分数。计时为编码器/解码器调用，不等于含数据读取和 LiDAR 投影的完整系统延迟。当前 benchmark 使用 CPU wall clock 包围 GPU 调用，没有显式 CUDA 同步；准确模型计时与端到端计时需要补充实现，不能直接把现有数值作为准确 GPU 时长。关闭 compute_scores 时也会输出 benchmark 和峰值显存，但不会应用质量评测分支中的计时跳过逻辑。
-
-当前测试不输出 LiDAR loss、AbsRel 或 RMSE；训练日志中的 `loss/lidar_inverse_depth` 不等于独立深度评测。独立深度指标应评估硬替换前的网络预测，尽量使用未参与输入/监督的点，避免把硬替换后锚点的零误差当作学习收益。
-
-测试默认保存图片；大规模评测可设 `test.save_image=false`。空数据不构成有效结果，开始前核对 split 与非零样本数。
-
-## 7. 配置与工具兼容性
-
-当前保留的历史文件有以下限制：
-
-- `config/model/encoder/costvolume.yaml` 中的 `use_lidar_gaussian_adapter`、`lidar_gaussian_edit_*` 等旧字段不在当前 EncoderCostVolumeCfg 中，也没有对应的属性修正前向路径，不能通过开启字段启用历史 adapter。
-- `test.save_lidar_alpha_diagnostics` 和 `train.enable_depth_losses` 等遗留 YAML 字段没有当前对应执行逻辑，不应据此宣称功能已启用。
-- `src/scripts/measure_context_alignment.py` 使用硬编码的历史图片目录与关键点，是一次性诊断脚本。
-- `wo_cost_volume_refine` 当前有实际执行分支，并非其他分支文档所说的 no-op；修改该架构开关可能改变 checkpoint 结构，需单独验证。
-
-## 8. 代码目录
-
-```text
-config/experiment/full_shared.yaml     # full_shared 训练与测试入口
-config/dataset/nuscenes.yaml            # nuScenes 基础配置
-src/dataset/dataset_nuscenes.py         # 时序窗口、投影、动态 mask
-src/model/encoder/encoder_costvolume.py # 共享编码器与 LiDAR 硬替换
-src/model/encoder/costvolume/           # cost volume / 深度 refinement
-src/model/model_wrapper.py             # 训练、评测、优化器
-src/loss/                              # 损失实现
-tests/                                 # 几何、硬替换、逆深度监督检查
-```
-
-环境配置请直接查阅 [MVSplat 官方 GitHub 的 Installation 说明](https://github.com/donydchen/mvsplat#installation)。本项目不提供环境搭建步骤，安装过程以原仓库说明为准；预训练资源也请参照官方仓库。
-
-## 9. 致谢与引用
-
-本项目基于 [MVSplat](https://github.com/donydchen/mvsplat) 开发，原项目安装与预训练资源以其官方说明为准。
+本项目基于 MVSplat。引用基础方法时请使用 [ECCV 2024 正式会议论文](https://doi.org/10.1007/978-3-031-72664-4_21)。
 
 ```bibtex
-@article{chen2024mvsplat,
-  title   = {MVSplat: Efficient 3D Gaussian Splatting from Sparse Multi-View Images},
-  author  = {Chen, Yuedong and Xu, Haofei and Zheng, Chuanxia and Zhuang, Bohan and Pollefeys, Marc and Geiger, Andreas and Cham, Tat-Jen and Cai, Jianfei},
-  journal = {arXiv preprint arXiv:2403.14627},
-  year    = {2024}
+@inproceedings{chen2024mvsplat,
+  author    = {Chen, Yuedong and Xu, Haofei and Zheng, Chuanxia and Zhuang, Bohan
+               and Pollefeys, Marc and Geiger, Andreas and Cham, Tat-Jen and Cai, Jianfei},
+  title     = {{MVSplat}: Efficient {3D} Gaussian Splatting from Sparse Multi-View Images},
+  booktitle = {Computer Vision -- ECCV 2024},
+  pages     = {370--386},
+  year      = {2024},
+  doi       = {10.1007/978-3-031-72664-4_21}
 }
 ```
 
-## 10. 版权声明
+## 致谢
+
+感谢刘梦娇参与本项目的消融实验。
+
+## 版权声明
 
 Copyright © 2026 张雪丽. All rights reserved.
 

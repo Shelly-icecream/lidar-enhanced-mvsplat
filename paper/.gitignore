@@ -1,0 +1,17 @@
+# Local manuscript sources and PDFs
+/chapter3.tex
+/chapter3.pdf
+/main.tex
+/main.pdf
+
+# LaTeX build artifacts
+/*.aux
+/*.bbl
+/*.blg
+/*.fdb_latexmk
+/*.fls
+/*.log
+/*.out
+/*.synctex.gz
+/*.toc
+/*.xdv
