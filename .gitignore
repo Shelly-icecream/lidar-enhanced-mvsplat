@@ -163,6 +163,9 @@ cython_debug/
 /datasets
 /dataset_cache
 
+# Local TensorBoard logs
+/runs/
+
 # Outputs (keep only the README inference examples tracked)
 /outputs/**
 !/outputs/**/
